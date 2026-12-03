@@ -8,7 +8,8 @@ dynamic_title = false
 
 [font]
 normal = { family = "AtkynsonMono Nerd Font" }
-size = 11.5
+# size = 11.5
+size = 9.5
 
 [mouse]
 hide_when_typing = true
