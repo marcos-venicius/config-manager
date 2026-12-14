@@ -9,6 +9,9 @@ true-color = true
 insert-final-newline = false
 auto-pairs = false
 
+[editor.diff-view]
+layout = "inline"
+
 [editor.auto-save]
 after-delay.enable = false
 

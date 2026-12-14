@@ -1,0 +1,206 @@
+#!/usr/bin/env -S python3 -I
+#
+# tmux-resurrect hook (post-save-layout): makes Claude Code panes come back in
+# the conversation they were in.
+#
+#   resurrect-claude <resurrect save file>
+#
+# resurrect only records the command line of each pane, and for Claude that is
+# a bare "claude" no matter which conversation is open, so two panes in the
+# same folder would be indistinguishable. Claude Code keeps one record per
+# running process in ~/.claude/sessions/<pid>.json with its session id: this
+# finds the record of the claude running in each pane and rewrites the pane's
+# saved command to "claude --resume <session id>".
+#
+# What this writes is typed into a shell when the snapshot is restored, and the
+# file is one record per line with tab separated fields. So nothing read from
+# a session record or a command line is copied as it comes: the id has to look
+# like a session id, flag values and folders are checked, and whatever fails
+# the check is left out. @resurrect-processes in .tmux.conf only relaunches a
+# claude command of the exact shape built here; keep the two in sync.
+#
+# Never fails the save: on any problem the file is left as resurrect wrote it.
+# -I above: no modules from this folder, the current one or PYTHONPATH.
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+
+HOME = os.path.expanduser("~")
+SESSIONS = os.path.join(HOME, ".claude", "sessions")
+PROJECTS = os.path.join(HOME, ".claude", "projects")
+
+SESSION_ID = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+FLAG_VALUE = re.compile(r"[A-Za-z0-9._:-]+")
+
+# flags worth carrying over to the resumed session. Anything else is dropped,
+# above all a prompt given on the command line, which would be sent again.
+# Nothing that loosens permissions is here on purpose: a flag is recognised by
+# its text alone, and the same text can be the value of some other option.
+KEEP_BARE = {"--chrome"}
+KEEP_VALUE = {"--model", "--effort"}
+
+
+def proc_stat(pid):
+    """(parent pid, start time, in the foreground) or None when it is gone."""
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            # the command name sits in parentheses and may contain spaces
+            fields = f.read().rsplit(")", 1)[1].split()
+    except (OSError, IndexError):
+        return None
+    # process group against the terminal's foreground process group
+    return int(fields[1]), fields[19], fields[2] == fields[5]
+
+
+def live_sessions():
+    """Session records whose process is still the one that wrote them."""
+    sessions = []
+    for path in glob.glob(os.path.join(SESSIONS, "*.json")):
+        try:
+            with open(path) as f:
+                record = json.load(f)
+            pid = int(record["pid"])
+            session_id = record["sessionId"]
+            cwd = record.get("cwd")
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+        if not isinstance(session_id, str) or not SESSION_ID.fullmatch(session_id):
+            continue
+        stat = proc_stat(pid)
+        # pids are reused: the start time tells a stale record apart
+        if stat is None or stat[1] != str(record.get("procStart")):
+            continue
+        if record.get("kind", "interactive") != "interactive":
+            continue
+        sessions.append((pid, session_id, safe_dir(cwd), stat[2]))
+    return sessions
+
+
+def safe_dir(path):
+    """The folder, or None when it cannot go in a tab separated line."""
+    if not isinstance(path, str) or not path.startswith("/"):
+        return None
+    if any(ord(c) < 32 or ord(c) == 127 for c in path):
+        return None
+    return path if os.path.isdir(path) else None
+
+
+def depth_below(pid, ancestor):
+    """How many levels pid sits below ancestor, None when it does not."""
+    depth = 0
+    while pid > 1:
+        if pid == ancestor:
+            return depth
+        stat = proc_stat(pid)
+        if stat is None:
+            return None
+        pid = stat[0]
+        depth += 1
+    return None
+
+
+def kept_flags(pid):
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            argv = f.read().decode(errors="replace").split("\0")[1:]
+    except OSError:
+        return []
+    kept = []
+    i = 0
+    while i < len(argv) and argv[i] != "--":
+        arg = argv[i]
+        name, _, value = arg.partition("=")
+        if arg in KEEP_BARE:
+            if arg not in kept:
+                kept.append(arg)
+        elif name in KEEP_VALUE:
+            if "=" not in arg and i + 1 < len(argv):
+                i += 1
+                value = argv[i]
+            if FLAG_VALUE.fullmatch(value) and name not in kept:
+                kept += [name, value]
+        i += 1
+    return kept
+
+
+def has_transcript(session_id):
+    # a session nobody typed into has nothing to resume
+    return bool(glob.glob(os.path.join(PROJECTS, "*", session_id + ".jsonl")))
+
+
+def pane_commands():
+    """(session name, window index, pane index) -> (directory, command)."""
+    out = subprocess.run(
+        ["tmux", "list-panes", "-a", "-F",
+         "#{session_name}\t#{window_index}\t#{pane_index}\t#{pane_pid}"],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    sessions = live_sessions()
+    commands = {}
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) != 4:
+            continue
+        pane_pid = int(parts[3])
+        # the one on screen rather than one suspended with ctrl-z, then the
+        # one closest to the pane's shell rather than one it spawned itself
+        best = None
+        for pid, session_id, cwd, foreground in sessions:
+            depth = depth_below(pid, pane_pid)
+            if depth is None:
+                continue
+            rank = (not foreground, depth)
+            if best is None or rank < best[0]:
+                best = (rank, pid, session_id, cwd)
+        if best is None:
+            continue
+        _, pid, session_id, cwd = best
+        argv = ["claude"]
+        if has_transcript(session_id):
+            argv += ["--resume", session_id]
+        argv += kept_flags(pid)
+        # every piece was checked above, none needs quoting
+        commands[tuple(parts[:3])] = (cwd, " ".join(argv))
+    return commands
+
+
+def rewrite(path):
+    commands = pane_commands()
+    if not commands:
+        return
+    with open(path) as f:
+        lines = f.read().split("\n")
+    changed = False
+    for n, line in enumerate(lines):
+        # pane, session, window, window active, flags, pane index, title,
+        # :directory, pane active, command, :full command
+        fields = line.split("\t")
+        if len(fields) != 11 or fields[0] != "pane":
+            continue
+        found = commands.get((fields[1], fields[2], fields[5]))
+        if found is None:
+            continue
+        cwd, command = found
+        if cwd:
+            # --resume only finds the conversation from its own folder
+            fields[7] = ":" + cwd
+        fields[10] = ":" + command
+        lines[n] = "\t".join(fields)
+        changed = True
+    if not changed:
+        return
+    tmp = path + ".claude.tmp"
+    with open(tmp, "w") as f:
+        f.write("\n".join(lines))
+    os.replace(tmp, path)
+
+
+if __name__ == "__main__":
+    try:
+        if len(sys.argv) == 2:
+            rewrite(sys.argv[1])
+    except Exception:
+        pass

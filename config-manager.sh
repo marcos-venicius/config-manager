@@ -710,6 +710,8 @@ HEALTH_tpm=(
 	'[ -x $HOME/.tmux/plugins/tpm/tpm ]'
 	'[ -d $HOME/.tmux/plugins/tmux ]'
 	'[ -d $HOME/.tmux/plugins/tmux-claude-hatch ]'
+	'[ -d $HOME/.tmux/plugins/tmux-resurrect ]'
+	'[ -d $HOME/.tmux/plugins/tmux-continuum ]'
 )
 UPDATE_tpm=(
 	'cd $HOME/.tmux/plugins/tpm && git pull --ff-only'
